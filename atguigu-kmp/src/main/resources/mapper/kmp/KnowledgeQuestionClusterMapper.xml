@@ -1,0 +1,140 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.atguigu.kmp.mapper.KnowledgeQuestionClusterMapper">
+
+    <resultMap id="KnowledgeQuestionClusterResult"
+            type="com.atguigu.kmp.entity.KnowledgeQuestionCluster"
+            autoMapping="true">
+        <id property="id" column="id" />
+        <result property="recentQuestions" column="recent_questions"
+                javaType="java.util.List"
+                typeHandler="com.atguigu.kmp.typehandler.KnowledgeRecentQuestionListTypeHandler" />
+    </resultMap>
+
+    <select id="selectQuestionClusterPage"
+            resultMap="KnowledgeQuestionClusterResult">
+        SELECT
+            qc.*,
+            ku.knowledge_unit_name,
+            kg.knowledge_group_name
+        FROM kmp_knowledge_question_cluster qc
+        INNER JOIN kmp_knowledge_unit ku
+            ON ku.id = qc.knowledge_unit_id
+            AND ku.is_deleted = 0
+        INNER JOIN kmp_knowledge_group kg
+            ON kg.id = qc.knowledge_group_id
+            AND kg.is_deleted = 0
+        WHERE qc.is_deleted = 0
+        <if test="query.knowledgeUnitName != null and query.knowledgeUnitName != ''">
+            AND ku.knowledge_unit_name LIKE CONCAT('%', #{query.knowledgeUnitName}, '%')
+        </if>
+        <if test="query.standardQuestion != null and query.standardQuestion != ''">
+            AND qc.standard_question LIKE CONCAT('%', #{query.standardQuestion}, '%')
+        </if>
+        <if test="query.status != null">
+            AND qc.status = #{query.status}
+        </if>
+        ORDER BY qc.update_time DESC, qc.id DESC
+    </select>
+
+    <!-- 知识缺失是问题簇运营视图，仅返回无帮助与资料缺失拒答合计大于零的记录。 -->
+    <select id="selectKnowledgeMissingPage"
+            resultMap="KnowledgeQuestionClusterResult">
+        SELECT
+            qc.*,
+            ku.knowledge_unit_name,
+            kg.knowledge_group_name
+        FROM kmp_knowledge_question_cluster qc
+        INNER JOIN kmp_knowledge_unit ku
+            ON ku.id = qc.knowledge_unit_id
+            AND ku.is_deleted = 0
+        INNER JOIN kmp_knowledge_group kg
+            ON kg.id = qc.knowledge_group_id
+            AND kg.is_deleted = 0
+        WHERE qc.is_deleted = 0
+          AND (COALESCE(qc.unhelpful_count, 0) + COALESCE(qc.refusal_count, 0)) &gt; 0
+        <if test="query.knowledgeUnitName != null and query.knowledgeUnitName != ''">
+            AND ku.knowledge_unit_name LIKE CONCAT('%', #{query.knowledgeUnitName}, '%')
+        </if>
+        <if test="query.standardQuestion != null and query.standardQuestion != ''">
+            AND qc.standard_question LIKE CONCAT('%', #{query.standardQuestion}, '%')
+        </if>
+        <if test="query.status != null">
+            AND qc.status = #{query.status}
+        </if>
+        ORDER BY (COALESCE(qc.unhelpful_count, 0) + COALESCE(qc.refusal_count, 0)) DESC,
+                 qc.id DESC
+    </select>
+
+    <!-- 热度严格按 PRD 4.7.9 计算，相同分数再按累计值和主键降序。 -->
+    <select id="selectRecommendedFaqs" resultType="com.atguigu.kmp.entity.KnowledgeQuestionCluster">
+        SELECT qc.id,
+               qc.standard_question,
+               ROUND(100 * (
+                   0.35 * LEAST(COALESCE(qc.association_count, 0) / 20.0, 1)
+                 + 0.20 * LEAST(COALESCE(qc.faq_click_count, 0) / 10.0, 1)
+                 + 0.25 * LEAST((COALESCE(qc.faq_click_count, 0) + 1)
+                                / (COALESCE(qc.exposure_count, 0) + 5.0), 1)
+                 + 0.20 * ((COALESCE(qc.helpful_count, 0) + 1)
+                           / (COALESCE(qc.helpful_count, 0)
+                              + COALESCE(qc.unhelpful_count, 0) + 2.0))
+               ), 2) AS hot_score
+        FROM kmp_knowledge_question_cluster qc
+        INNER JOIN kmp_knowledge_unit ku
+          ON ku.id = qc.knowledge_unit_id
+         AND ku.knowledge_group_id = qc.knowledge_group_id
+         AND ku.is_deleted = 0
+        INNER JOIN kmp_knowledge_group kg
+          ON kg.id = qc.knowledge_group_id
+         AND kg.is_deleted = 0
+        WHERE qc.is_deleted = 0
+          AND qc.status = 2
+          AND ku.knowledge_unit_name = #{itemName}
+        ORDER BY hot_score DESC,
+                 qc.association_count DESC,
+                 qc.faq_click_count DESC,
+                 qc.id DESC
+        LIMIT #{limit}
+    </select>
+
+    <!-- ES 只提供候选 ID，MySQL 再校验发布状态及知识归属。 -->
+    <select id="selectPublishedFaqsByIds" resultType="com.atguigu.kmp.entity.KnowledgeQuestionCluster">
+        SELECT qc.id, qc.standard_question
+        FROM kmp_knowledge_question_cluster qc
+        INNER JOIN kmp_knowledge_unit ku
+          ON ku.id = qc.knowledge_unit_id
+         AND ku.knowledge_group_id = qc.knowledge_group_id
+         AND ku.is_deleted = 0
+        INNER JOIN kmp_knowledge_group kg
+          ON kg.id = qc.knowledge_group_id
+         AND kg.is_deleted = 0
+        WHERE qc.is_deleted = 0
+          AND qc.status = 2
+          AND qc.id IN
+          <foreach collection="ids" item="id" open="(" separator="," close=")">
+              #{id}
+          </foreach>
+    </select>
+
+    <!-- 标准答案只在点选时读取，且必须同时满足状态与归属有效。 -->
+    <select id="selectPublishedFaqById" resultType="com.atguigu.kmp.entity.KnowledgeQuestionCluster">
+        SELECT qc.id,
+               qc.standard_question,
+               qc.standard_answer,
+               qc.knowledge_group_id,
+               qc.knowledge_unit_id
+        FROM kmp_knowledge_question_cluster qc
+        INNER JOIN kmp_knowledge_unit ku
+          ON ku.id = qc.knowledge_unit_id
+         AND ku.knowledge_group_id = qc.knowledge_group_id
+         AND ku.is_deleted = 0
+        INNER JOIN kmp_knowledge_group kg
+          ON kg.id = qc.knowledge_group_id
+         AND kg.is_deleted = 0
+        WHERE qc.id = #{id}
+          AND qc.is_deleted = 0
+          AND qc.status = 2
+        LIMIT 1
+    </select>
+
+</mapper>
